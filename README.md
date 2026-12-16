@@ -54,3 +54,38 @@ iframe clipped by the host page or automatically scroll the surrounding Hivebrit
 page. Keep the iframe itself visible during the tour and verify its real dimensions.
 
 Validation commands: `npm run build` and `npx tsc --noEmit`.
+
+## Hivebrite authentication test (Milestone 1)
+
+The **Connect to Results Network** button starts a one-time OAuth/OIDC test in
+the top-level browser window. It retrieves the signed-in member's profile from
+Hivebrite's Partner User API, briefly displays the member's name, then attempts
+to revoke the temporary token. It does not create a persistent Resource Hub session.
+
+The Netlify Functions require the existing `HIVEBRITE_CLIENT_ID`,
+`HIVEBRITE_CLIENT_SECRET`, `HIVEBRITE_REDIRECT_URI`,
+`HIVEBRITE_AUTH_BASE_URL`, and `HIVEBRITE_API_BASE_URL` variables, plus a new
+`HIVEBRITE_TRANSACTION_KEY`. Configure them only in the `hivebrite-integration`
+branch's Netlify environment. The callback URI must be the registered
+`https://hivebrite-integration--taupe-gecko-e1d201.netlify.app/.netlify/functions/auth-callback`.
+
+Generate `HIVEBRITE_TRANSACTION_KEY` as a random 32-byte Base64 value, for
+example with `openssl rand -base64 32`. Add it directly to Netlify's secure
+environment-variable settings; do not commit it, expose it to client code, or
+send it in chat. The key encrypts and authenticates the short-lived OAuth
+transaction cookie and confirmation payload. The functions require
+HTTPS, use Secure/HttpOnly/SameSite=Lax cookies, and fail closed if the provider
+no longer advertises S256 PKCE or HTTP Basic client authentication.
+
+The Vite configuration does not expose unprefixed `HIVEBRITE_*` variables to
+the browser bundle, and the functions are not imported into the client
+application. Do not rename secrets with a `VITE_` prefix.
+
+Run `npm run test:auth`, `npx tsc --noEmit`, and `npm run build` for local checks.
+The authentication test script uses Node.js 22.6 or newer; use Node.js 22 for
+the Netlify Functions runtime.
+For the live test, open the deployed experimental branch in a top-level browser
+window (not inside the Hivebrite iframe), then verify sign-in, consent and
+denial, the displayed member name, and unchanged Resource Hub browsing. The
+live provider flow requires the configured Netlify branch environment and
+cannot be completed by the local automated tests.

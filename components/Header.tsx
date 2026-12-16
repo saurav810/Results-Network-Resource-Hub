@@ -32,6 +32,16 @@ export const Header: React.FC<{ isLoading: boolean }> = ({ isLoading }) => {
                             >
                                 Share a resource
                             </Button>
+                            <Button
+                                as="a"
+                                href="/.netlify/functions/auth-login"
+                                variant="neutral"
+                                className="text-[1.075rem] px-3 py-2 shadow-none"
+                                target="_top"
+                                rel="noopener noreferrer"
+                            >
+                                Connect to Results Network
+                            </Button>
                         </div>
                     </div>
                 </div>

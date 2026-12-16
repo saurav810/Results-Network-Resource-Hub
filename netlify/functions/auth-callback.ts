@@ -1,6 +1,7 @@
 import { authorizationCodeGrant } from 'openid-client';
 import {
     HIVEBRITE_API_ORIGIN,
+    HIVEBRITE_AUTH_RESULT,
     HIVEBRITE_CALLBACK,
     HIVEBRITE_ISSUER,
     RESULT_COOKIE,
@@ -13,35 +14,64 @@ import {
     extractMemberName,
     getCookie,
     htmlResponse,
-    isAuthResult,
     isAuthTransaction,
+    logSafeAuthCallbackDiagnostic,
     parseAuthorizationResponse,
     readHivebriteSettings,
     readTransactionKey,
     redirectResponse,
     renderAuthResult,
+    sanitizeAuthPageUrl,
     setCookie,
+    type AuthCallbackDiagnosticCode,
     type AuthResult,
     type AuthTransaction,
     type NetlifyEvent,
     type NetlifyResponse,
-} from '../lib/auth.js';
+} from '../lib/auth.ts';
 
-function cleanRedirect(result: AuthResult, key: Buffer): NetlifyResponse {
-    const cookie = encryptCookie(
-        RESULT_COOKIE,
-        result,
-        key,
-        Date.now() + RESULT_TTL_SECONDS * 1000,
-    );
-    return redirectResponse(HIVEBRITE_CALLBACK, [
-        clearCookie(TRANSACTION_COOKIE),
-        setCookie(RESULT_COOKIE, cookie, RESULT_TTL_SECONDS),
-    ]);
+function terminalResponse(
+    statusCode: number,
+    reason: Extract<AuthResult, { status: 'error' }>['reason'] = 'invalid',
+): NetlifyResponse {
+    return {
+        ...sanitizeAuthPageUrl(
+            htmlResponse(statusCode, renderAuthResult({ status: 'error', reason })),
+        ),
+        multiValueHeaders: {
+            'Set-Cookie': [clearCookie(TRANSACTION_COOKIE), clearCookie(RESULT_COOKIE)],
+        },
+    };
 }
 
-function fallbackRedirect(): NetlifyResponse {
-    return redirectResponse('/', [clearCookie(TRANSACTION_COOKIE), clearCookie(RESULT_COOKIE)]);
+function callbackFailure(
+    category: AuthCallbackDiagnosticCode,
+    statusCode: number,
+    reason: Extract<AuthResult, { status: 'error' }>['reason'] = 'invalid',
+): NetlifyResponse {
+    logSafeAuthCallbackDiagnostic(category);
+    return terminalResponse(statusCode, reason);
+}
+
+function redirectToResult(result: AuthResult, key: Buffer): NetlifyResponse {
+    try {
+        const cookie = encryptCookie(
+            RESULT_COOKIE,
+            result,
+            key,
+            Date.now() + RESULT_TTL_SECONDS * 1000,
+        );
+        return redirectResponse(HIVEBRITE_AUTH_RESULT, [
+            clearCookie(TRANSACTION_COOKIE),
+            setCookie(RESULT_COOKIE, cookie, RESULT_TTL_SECONDS),
+        ]);
+    } catch {
+        return callbackFailure(
+            'result_cookie_encryption_failure',
+            500,
+            'provider',
+        );
+    }
 }
 
 function formEncoded(value: string): string {
@@ -98,20 +128,16 @@ async function retrieveMemberName(accessToken: string): Promise<string> {
     return extractMemberName(profile);
 }
 
-function validResult(value: unknown): AuthResult | undefined {
-    return isAuthResult(value) ? value : undefined;
-}
-
 export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
     let key: Buffer;
     try {
         key = readTransactionKey();
     } catch {
-        return fallbackRedirect();
+        return callbackFailure('callback_configuration_failure', 503, 'provider');
     }
 
     if (event.httpMethod !== 'GET') {
-        return cleanRedirect({ status: 'error', reason: 'invalid' }, key);
+        return callbackFailure('callback_method_validation_failure', 405);
     }
 
     let callbackUrl: URL;
@@ -119,49 +145,10 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
         callbackUrl = new URL(event.rawUrl);
         const expected = new URL(HIVEBRITE_CALLBACK);
         if (callbackUrl.origin !== expected.origin || callbackUrl.pathname !== expected.pathname) {
-            return cleanRedirect({ status: 'error', reason: 'invalid' }, key);
+            return callbackFailure('callback_url_validation_failure', 400);
         }
     } catch {
-        return cleanRedirect({ status: 'error', reason: 'invalid' }, key);
-    }
-
-    if (!callbackUrl.search) {
-        try {
-            const resultValue = getCookie(event, RESULT_COOKIE);
-            if (resultValue) {
-                const result = validResult(
-                    decryptCookie<unknown>(RESULT_COOKIE, resultValue, key),
-                );
-                if (result) {
-                    return {
-                        ...htmlResponse(200, renderAuthResult(result)),
-                        multiValueHeaders: {
-                            'Set-Cookie': [
-                                clearCookie(RESULT_COOKIE),
-                                clearCookie(TRANSACTION_COOKIE),
-                            ],
-                        },
-                    };
-                }
-            }
-        } catch {
-            return {
-                ...htmlResponse(
-                    400,
-                    renderAuthResult({ status: 'error', reason: 'invalid' }),
-                ),
-                multiValueHeaders: {
-                    'Set-Cookie': [clearCookie(RESULT_COOKIE), clearCookie(TRANSACTION_COOKIE)],
-                },
-            };
-        }
-
-        return {
-            ...htmlResponse(400, renderAuthResult({ status: 'error', reason: 'invalid' })),
-            multiValueHeaders: {
-                'Set-Cookie': [clearCookie(RESULT_COOKIE), clearCookie(TRANSACTION_COOKIE)],
-            },
-        };
+        return callbackFailure('callback_url_validation_failure', 400);
     }
 
     let transaction: AuthTransaction;
@@ -172,7 +159,8 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
         if (!isAuthTransaction(decoded)) throw new Error('Invalid authorization transaction.');
         transaction = decoded;
     } catch {
-        return cleanRedirect({ status: 'error', reason: 'invalid' }, key);
+        logSafeAuthCallbackDiagnostic('transaction_cookie_validation_failure');
+        return redirectToResult({ status: 'error', reason: 'invalid' }, key);
     }
 
     const authorizationResponse = parseAuthorizationResponse(
@@ -180,27 +168,31 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
         transaction.state,
     );
     if (authorizationResponse.kind === 'invalid') {
-        return cleanRedirect({ status: 'error', reason: 'invalid' }, key);
+        logSafeAuthCallbackDiagnostic('authorization_state_validation_failure');
+        return redirectToResult({ status: 'error', reason: 'invalid' }, key);
     }
     if (authorizationResponse.kind === 'denied') {
-        return cleanRedirect({ status: 'error', reason: 'denied' }, key);
+        return redirectToResult({ status: 'error', reason: 'denied' }, key);
     }
 
     let settings: ReturnType<typeof readHivebriteSettings>;
     try {
         settings = readHivebriteSettings();
     } catch {
-        return cleanRedirect({ status: 'error', reason: 'provider' }, key);
+        logSafeAuthCallbackDiagnostic('callback_configuration_failure');
+        return redirectToResult({ status: 'error', reason: 'provider' }, key);
     }
 
-    let config: Awaited<ReturnType<typeof discoverHivebrite>> | undefined;
-    let tokens:
-        | Awaited<ReturnType<typeof authorizationCodeGrant>>
-        | undefined;
-    let result: AuthResult = { status: 'error', reason: 'provider' };
-
+    let config: Awaited<ReturnType<typeof discoverHivebrite>>;
     try {
         config = await discoverHivebrite(settings.clientId, settings.clientSecret);
+    } catch {
+        logSafeAuthCallbackDiagnostic('oidc_discovery_failure');
+        return redirectToResult({ status: 'error', reason: 'provider' }, key);
+    }
+
+    let tokens: Awaited<ReturnType<typeof authorizationCodeGrant>>;
+    try {
         tokens = await authorizationCodeGrant(
             config,
             callbackUrl,
@@ -221,31 +213,31 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
         ) {
             throw new Error('Token response was invalid.');
         }
-
-        try {
-            const memberName = await retrieveMemberName(tokens.access_token);
-            result = { status: 'success', memberName };
-        } catch {
-            result = { status: 'error', reason: 'profile' };
-        }
     } catch {
-        result = { status: 'error', reason: 'provider' };
+        logSafeAuthCallbackDiagnostic('token_exchange_failure');
+        return redirectToResult({ status: 'error', reason: 'provider' }, key);
+    }
+
+    let result: AuthResult;
+    try {
+        const memberName = await retrieveMemberName(tokens.access_token);
+        result = { status: 'success', memberName };
+    } catch {
+        logSafeAuthCallbackDiagnostic('member_profile_retrieval_failure');
+        result = { status: 'error', reason: 'profile' };
     }
 
     const tokenToRevoke =
-        typeof tokens?.refresh_token === 'string' && tokens.refresh_token
+        typeof tokens.refresh_token === 'string' && tokens.refresh_token
             ? tokens.refresh_token
-            : typeof tokens?.access_token === 'string'
-              ? tokens.access_token
-              : undefined;
+            : tokens.access_token;
 
-    if (config && tokenToRevoke) {
-        try {
-            await revokeTemporaryToken(config, settings, tokenToRevoke);
-        } catch {
-            result = { status: 'error', reason: 'cleanup' };
-        }
+    try {
+        await revokeTemporaryToken(config, settings, tokenToRevoke);
+    } catch {
+        logSafeAuthCallbackDiagnostic('token_revocation_failure');
+        result = { status: 'error', reason: 'cleanup' };
     }
 
-    return cleanRedirect(result, settings.transactionKey);
+    return redirectToResult(result, key);
 }

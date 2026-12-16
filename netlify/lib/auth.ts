@@ -1,10 +1,11 @@
 import { createCipheriv, createDecipheriv, randomBytes, timingSafeEqual } from 'node:crypto';
-import { ClientSecretBasic, discovery } from 'openid-client';
 
 export const HIVEBRITE_ISSUER = 'https://auth.us.hivebrite.com';
 export const HIVEBRITE_API_ORIGIN = 'https://api.us.hivebrite.com';
 export const HIVEBRITE_CALLBACK =
     'https://hivebrite-integration--taupe-gecko-e1d201.netlify.app/.netlify/functions/auth-callback';
+export const HIVEBRITE_AUTH_RESULT =
+    'https://hivebrite-integration--taupe-gecko-e1d201.netlify.app/.netlify/functions/auth-result';
 
 export const TRANSACTION_COOKIE = '__Host-hivebrite-auth-txn';
 export const RESULT_COOKIE = '__Host-hivebrite-auth-result';
@@ -46,6 +47,69 @@ export type AuthResult =
           reason: 'denied' | 'invalid' | 'provider' | 'profile' | 'cleanup';
       };
 
+export type AuthDiagnosticCode =
+    | 'missing_environment_variable'
+    | 'invalid_transaction_key_format'
+    | 'invalid_authorization_base_url'
+    | 'invalid_api_base_url'
+    | 'redirect_uri_mismatch'
+    | 'oidc_discovery_failure'
+    | 'unsupported_provider_metadata'
+    | 'pkce_generation_failure'
+    | 'authorization_url_construction_failure'
+    | 'cookie_encryption_failure'
+    | 'runtime_compatibility'
+    | 'unexpected_auth_login_failure';
+
+export type AuthCallbackDiagnosticCode =
+    | 'callback_configuration_failure'
+    | 'callback_method_validation_failure'
+    | 'callback_url_validation_failure'
+    | 'transaction_cookie_validation_failure'
+    | 'authorization_state_validation_failure'
+    | 'oidc_discovery_failure'
+    | 'token_exchange_failure'
+    | 'member_profile_retrieval_failure'
+    | 'token_revocation_failure'
+    | 'result_cookie_validation_failure'
+    | 'result_cookie_encryption_failure';
+
+type HivebriteEnvironmentVariableName =
+    | 'HIVEBRITE_CLIENT_ID'
+    | 'HIVEBRITE_CLIENT_SECRET'
+    | 'HIVEBRITE_REDIRECT_URI'
+    | 'HIVEBRITE_AUTH_BASE_URL'
+    | 'HIVEBRITE_API_BASE_URL'
+    | 'HIVEBRITE_TRANSACTION_KEY';
+
+type ProviderMetadataField =
+    | 'issuer'
+    | 'code_challenge_methods_supported'
+    | 'response_modes_supported'
+    | 'scopes_supported'
+    | 'token_endpoint_auth_methods_supported'
+    | 'revocation_endpoint';
+
+interface AuthDiagnosticContext {
+    environmentVariableName?: HivebriteEnvironmentVariableName;
+    metadataField?: ProviderMetadataField;
+}
+
+export class AuthDiagnosticError extends Error {
+    readonly diagnosticCode: AuthDiagnosticCode;
+    readonly context: AuthDiagnosticContext;
+
+    constructor(
+        diagnosticCode: AuthDiagnosticCode,
+        context: AuthDiagnosticContext = {},
+    ) {
+        super(diagnosticCode);
+        this.name = 'AuthDiagnosticError';
+        this.diagnosticCode = diagnosticCode;
+        this.context = context;
+    }
+}
+
 const BASE_HEADERS: Record<string, string> = {
     'Cache-Control': 'no-store, private, max-age=0',
     'Content-Security-Policy': "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
@@ -55,18 +119,26 @@ const BASE_HEADERS: Record<string, string> = {
     'X-Frame-Options': 'DENY',
 };
 
-function requiredEnvironmentValue(name: string): string {
+function requiredEnvironmentValue(name: HivebriteEnvironmentVariableName): string {
     const value = process.env[name]?.trim();
-    if (!value) throw new Error('Authentication configuration is incomplete.');
+    if (!value) {
+        throw new AuthDiagnosticError('missing_environment_variable', {
+            environmentVariableName: name,
+        });
+    }
     return value;
 }
 
-function requireOrigin(value: string, expectedOrigin: string): void {
+function requireOrigin(
+    value: string,
+    expectedOrigin: string,
+    diagnosticCode: 'invalid_authorization_base_url' | 'invalid_api_base_url',
+): void {
     let url: URL;
     try {
         url = new URL(value);
     } catch {
-        throw new Error('Authentication configuration is invalid.');
+        throw new AuthDiagnosticError(diagnosticCode);
     }
 
     if (
@@ -78,7 +150,7 @@ function requireOrigin(value: string, expectedOrigin: string): void {
         url.username ||
         url.password
     ) {
-        throw new Error('Authentication configuration is invalid.');
+        throw new AuthDiagnosticError(diagnosticCode);
     }
 }
 
@@ -86,18 +158,26 @@ export function readTransactionKey(): Buffer {
     const encodedKey = requiredEnvironmentValue('HIVEBRITE_TRANSACTION_KEY');
     const key = Buffer.from(encodedKey, 'base64');
     if (key.length !== 32 || key.toString('base64') !== encodedKey) {
-        throw new Error('Authentication configuration is invalid.');
+        throw new AuthDiagnosticError('invalid_transaction_key_format');
     }
     return key;
 }
 
 export function readHivebriteSettings(): HivebriteSettings {
-    requireOrigin(requiredEnvironmentValue('HIVEBRITE_AUTH_BASE_URL'), HIVEBRITE_ISSUER);
-    requireOrigin(requiredEnvironmentValue('HIVEBRITE_API_BASE_URL'), HIVEBRITE_API_ORIGIN);
+    requireOrigin(
+        requiredEnvironmentValue('HIVEBRITE_AUTH_BASE_URL'),
+        HIVEBRITE_ISSUER,
+        'invalid_authorization_base_url',
+    );
+    requireOrigin(
+        requiredEnvironmentValue('HIVEBRITE_API_BASE_URL'),
+        HIVEBRITE_API_ORIGIN,
+        'invalid_api_base_url',
+    );
 
     const callbackUri = requiredEnvironmentValue('HIVEBRITE_REDIRECT_URI');
     if (callbackUri !== HIVEBRITE_CALLBACK) {
-        throw new Error('Authentication configuration is invalid.');
+        throw new AuthDiagnosticError('redirect_uri_mismatch');
     }
 
     return {
@@ -108,27 +188,116 @@ export function readHivebriteSettings(): HivebriteSettings {
     };
 }
 
-export async function discoverHivebrite(clientId: string, clientSecret: string) {
-    const config = await discovery(
-        new URL(HIVEBRITE_ISSUER),
-        clientId,
-        { client_secret: clientSecret },
-        ClientSecretBasic(clientSecret),
-    );
-    const metadata = config.serverMetadata();
+export function assertSupportedNodeRuntime(version = process.versions.node): void {
+    const majorVersion = /^v?(\d+)\./.exec(version)?.[1];
+    if (!majorVersion || Number(majorVersion) < 20) {
+        throw new AuthDiagnosticError('runtime_compatibility');
+    }
+}
 
-    if (
-        metadata.issuer !== HIVEBRITE_ISSUER ||
-        !metadata.code_challenge_methods_supported?.includes('S256') ||
-        !metadata.response_modes_supported?.includes('query') ||
-        !metadata.scopes_supported?.includes('openid') ||
-        !metadata.token_endpoint_auth_methods_supported?.includes('client_secret_basic') ||
-        metadata.revocation_endpoint !== `${HIVEBRITE_ISSUER}/oauth2/revoke`
-    ) {
-        throw new Error('Hivebrite authentication metadata does not support the required protections.');
+export type OpenIdClient = typeof import('openid-client');
+
+export async function loadOpenIdClient(): Promise<OpenIdClient> {
+    try {
+        return await import('openid-client');
+    } catch {
+        assertSupportedNodeRuntime();
+        throw new AuthDiagnosticError('unexpected_auth_login_failure');
+    }
+}
+
+export async function discoverHivebrite(
+    clientId: string,
+    clientSecret: string,
+    openIdClient?: OpenIdClient,
+) {
+    const oidc = openIdClient ?? (await loadOpenIdClient());
+    let config: Awaited<ReturnType<typeof oidc.discovery>>;
+    try {
+        config = await oidc.discovery(
+            new URL(HIVEBRITE_ISSUER),
+            clientId,
+            { client_secret: clientSecret },
+            oidc.ClientSecretBasic(clientSecret),
+        );
+    } catch {
+        throw new AuthDiagnosticError('oidc_discovery_failure');
+    }
+
+    let metadata: ReturnType<typeof config.serverMetadata>;
+    try {
+        metadata = config.serverMetadata();
+    } catch {
+        throw new AuthDiagnosticError('oidc_discovery_failure');
+    }
+
+    const unsupportedField: ProviderMetadataField | undefined =
+        metadata.issuer !== HIVEBRITE_ISSUER
+            ? 'issuer'
+            : !metadata.code_challenge_methods_supported?.includes('S256')
+              ? 'code_challenge_methods_supported'
+              : !metadata.response_modes_supported?.includes('query')
+                ? 'response_modes_supported'
+                : !metadata.scopes_supported?.includes('openid')
+                  ? 'scopes_supported'
+                  : !metadata.token_endpoint_auth_methods_supported?.includes(
+                        'client_secret_basic',
+                    )
+                    ? 'token_endpoint_auth_methods_supported'
+                    : metadata.revocation_endpoint !== `${HIVEBRITE_ISSUER}/oauth2/revoke`
+                      ? 'revocation_endpoint'
+                      : undefined;
+
+    if (unsupportedField) {
+        throw new AuthDiagnosticError('unsupported_provider_metadata', {
+            metadataField: unsupportedField,
+        });
     }
 
     return config;
+}
+
+export function logSafeAuthDiagnostic(
+    error: unknown,
+    fallbackCode: AuthDiagnosticCode,
+): void {
+    const diagnostic =
+        error instanceof AuthDiagnosticError
+            ? error
+            : new AuthDiagnosticError(fallbackCode);
+    const entry: Record<string, string> = {
+        event: 'hivebrite_auth_login_failure',
+        category: diagnostic.diagnosticCode,
+    };
+
+    if (
+        diagnostic.diagnosticCode === 'missing_environment_variable' &&
+        diagnostic.context.environmentVariableName
+    ) {
+        entry.environmentVariable = diagnostic.context.environmentVariableName;
+    }
+    if (
+        diagnostic.diagnosticCode === 'unsupported_provider_metadata' &&
+        diagnostic.context.metadataField
+    ) {
+        entry.metadataField = diagnostic.context.metadataField;
+    }
+    if (diagnostic.diagnosticCode === 'runtime_compatibility') {
+        entry.nodeVersion = process.versions.node;
+    }
+
+    console.error(JSON.stringify(entry));
+}
+
+export function logSafeAuthCallbackDiagnostic(
+    category: AuthCallbackDiagnosticCode,
+): void {
+    console.error(
+        JSON.stringify({
+            event: 'hivebrite_auth_callback_failure',
+            category,
+        }),
+    );
 }
 
 export function encryptCookie(
@@ -274,6 +443,21 @@ export function htmlResponse(statusCode: number, body: string): NetlifyResponse 
             'Content-Type': 'text/html; charset=utf-8',
         },
         body,
+    };
+}
+
+export function sanitizeAuthPageUrl(response: NetlifyResponse): NetlifyResponse {
+    const nonce = randomBytes(16).toString('base64url');
+    return {
+        ...response,
+        headers: {
+            ...response.headers,
+            'Content-Security-Policy': `${BASE_HEADERS['Content-Security-Policy']}; script-src 'nonce-${nonce}'`,
+        },
+        body: response.body.replace(
+            '<head>',
+            `<head><script nonce="${nonce}">history.replaceState(null,'',location.pathname)</script>`,
+        ),
     };
 }
 
